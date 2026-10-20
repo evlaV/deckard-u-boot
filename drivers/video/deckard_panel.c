@@ -9,6 +9,7 @@
 #include <panel.h>
 #include <asm/gpio.h>
 #include <dm/device_compat.h>
+#include <time.h>
 #include <linux/delay.h>
 #include <power/regulator.h>
 
@@ -35,6 +36,8 @@
 // Brightness settings
 #define BRIGHTNESS_DEFAULT 256
 #define BRIGHTNESS_MAX_120 367
+/* No brightness waiting to be set */
+#define DECKARD_PANEL_BRIGHTNESS_INVALID	-1
 
 // Panel settings
 #define VFP		700
@@ -91,7 +94,6 @@ struct udevice *panels_regs[REGULATOR_COUNT];
 struct gpio_desc reset1_gpio;
 struct gpio_desc reset2_gpio;
 static bool panels_power_probed;
-static bool panels_powered_on;
 
 struct deckard_panel_priv {
 	struct udevice *dev;
@@ -99,7 +101,25 @@ struct deckard_panel_priv {
 	u8 panel_mfg_info[PANEL_MFG_INFO_NUM_BYTES];
 	u8 panel_read_data[512];
 	char panel_vendor;
+	/* When exit sleep was sent */
+	unsigned long exit_sleep_us;
+	/* Brightness to set after display on, or DECKARD_PANEL_BRIGHTNESS_INVALID */
+	int pending_brightness;
 };
+
+/*
+ * After exit sleep, a panel needs 100 ms before display on. Instead of
+ * waiting for each panel in turn, hold back display on until both panels
+ * have been sent exit sleep, so the waits overlap.
+ */
+#define PANEL_EXIT_SLEEP_US	100000
+/* The two panels, indexed by dev_seq() */
+#define NUM_PANELS		2
+
+/* Number of enable_backlight calls since power on; 0 when powered off */
+static int panels_backlight_enabled;
+/* Panels sent exit sleep but not display on yet, or NULL */
+static struct deckard_panel_priv *panels_pending[NUM_PANELS];
 
 /* 90Hz */
 static const struct display_timing default_timing = {
@@ -311,18 +331,21 @@ static void dsi_write_panel_on(struct deckard_panel_priv *priv)
 	deckard_panel_dsi_write_buffer(priv, pps_cmd);
 	deckard_panel_dsi_write_seq(priv, MIPI_DCS_SET_TEAR_ON, 0x00);
 	deckard_panel_dsi_write_seq(priv, MIPI_DCS_EXIT_SLEEP_MODE);
-	mdelay(170);
-	deckard_panel_dsi_write_seq(priv, MIPI_DCS_SET_DISPLAY_ON);
+
+	/* Display on is sent by panel_display_on() */
+	priv->exit_sleep_us = timer_get_us();
+	priv->pending_brightness = DECKARD_PANEL_BRIGHTNESS_INVALID;
 }
 
-static void dsi_panel_on(struct deckard_panel_priv *priv)
+/* Returns false if the panel didn't answer and wasn't sent exit sleep */
+static bool dsi_panel_on(struct deckard_panel_priv *priv)
 {
 	// Read panel MFG info
 	// if we can't read info from the panels, don't continue to try initialization
 	// we mainly hit this when bringing up new boards or on testers, where panels
 	// are not connected, resulting in long boot times as each init command times out
 	if ( get_panel_info(priv) < 0 )
-		return;
+		return false;
 
 	//panel_info_show(priv);
 
@@ -340,6 +363,8 @@ static void dsi_panel_on(struct deckard_panel_priv *priv)
 	}
 
 	dsi_write_panel_on(priv);
+
+	return true;
 }
 
 static int set_brightness(struct deckard_panel_priv *priv, u16 brightness, bool video_mode)
@@ -377,12 +402,28 @@ static int set_brightness(struct deckard_panel_priv *priv, u16 brightness, bool 
 	return 0;
 }
 
+/* Send display on once the panel's wait after exit sleep is over */
+static void panel_display_on(struct deckard_panel_priv *priv)
+{
+	unsigned long waited = timer_get_us() - priv->exit_sleep_us;
+
+	if (waited < PANEL_EXIT_SLEEP_US)
+		udelay(PANEL_EXIT_SLEEP_US - waited);
+	deckard_panel_dsi_write_seq(priv, MIPI_DCS_SET_DISPLAY_ON);
+
+	/* Brightness set while we were waiting */
+	if (priv->pending_brightness != DECKARD_PANEL_BRIGHTNESS_INVALID)
+		set_brightness(priv, priv->pending_brightness, true);
+}
+
 static int deckard_panel_panel_enable_backlight(struct udevice *dev)
 {
 	struct deckard_panel_priv *priv = dev_get_priv(dev);
 	struct mipi_dsi_panel_plat *plat = dev_get_plat(dev);
+	bool answered;
+	int i;
 
-	if (!panels_powered_on) {
+	if (!panels_backlight_enabled) {
 		regulator_set_enable_if_allowed(panels_regs[REGULATOR_PREBOOST], true);
 
 		mdelay(70);
@@ -405,23 +446,40 @@ static int deckard_panel_panel_enable_backlight(struct udevice *dev)
 		dm_gpio_set_value(&reset2_gpio, 1);
 
 		mdelay(20);
-
-		panels_powered_on = 1;
 	}
+	panels_backlight_enabled++;
 
 	plat->device->mode_flags |= MIPI_DSI_MODE_LPM;
 	priv->device = plat->device;
 
-	dsi_panel_on(priv);
+	answered = dsi_panel_on(priv);
 
 	//set_brightness(priv, BRIGHTNESS_DEFAULT, false);
+
+	if (answered)
+		panels_pending[dev_seq(dev)] = priv;
+
+	/*
+	 * Once both panels are enabled, turn on the ones that answered.
+	 * qcom_dpu_probe() enables them in order, so this keeps that order.
+	 */
+	if (panels_backlight_enabled >= NUM_PANELS) {
+		for (i = 0; i < NUM_PANELS; i++) {
+			if (panels_pending[i]) {
+				panel_display_on(panels_pending[i]);
+				panels_pending[i] = NULL;
+			}
+		}
+	}
 
 	return 0;
 }
 
 static void deckard_panel_panel_power_off(void)
 {
-	if (panels_powered_on) {
+	int i;
+
+	if (panels_backlight_enabled) {
 		regulator_set_enable_if_allowed(panels_regs[REGULATOR_BACKLIGHT_LEFT], false);
 		regulator_set_enable_if_allowed(panels_regs[REGULATOR_BACKLIGHT_RIGHT], false);
 		regulator_set_enable_if_allowed(panels_regs[REGULATOR_PREBOOST], false);
@@ -437,17 +495,23 @@ static void deckard_panel_panel_power_off(void)
 		mdelay(2);
 
 		regulator_set_enable_if_allowed(panels_regs[REGULATOR_VDDA], false);
-
-		panels_powered_on = 0;
 	}
+
+	/* Nothing to turn on any more; the next enable starts over */
+	panels_backlight_enabled = 0;
+	for (i = 0; i < NUM_PANELS; i++)
+		panels_pending[i] = NULL;
 }
 
 static int deckard_panel_panel_set_backlight(struct udevice *dev, int percent)
 {
 	struct deckard_panel_priv *priv = dev_get_priv(dev);
 
-	if (!percent)
+	if (!percent || percent == BACKLIGHT_OFF)
 		deckard_panel_panel_power_off();
+	else if (panels_pending[dev_seq(dev)])
+		/* Keep the order: display on, then brightness */
+		priv->pending_brightness = (percent * BRIGHTNESS_MAX_120) / 100;
 	else
 		set_brightness(priv, (percent * BRIGHTNESS_MAX_120) / 100, true);
 
@@ -509,6 +573,17 @@ static int deckard_panel_panel_of_to_plat(struct udevice *dev)
 	return 0;
 }
 
+static int deckard_panel_panel_bind(struct udevice *dev)
+{
+	if (dev_seq(dev) < 0 || dev_seq(dev) >= NUM_PANELS) {
+		dev_err(dev, "only %d panels are supported, not panel %d\n",
+			NUM_PANELS, dev_seq(dev));
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static int deckard_panel_panel_probe(struct udevice *dev)
 {
 	struct mipi_dsi_panel_plat *plat = dev_get_plat(dev);
@@ -551,6 +626,7 @@ U_BOOT_DRIVER(deckard_panel_panel) = {
 	.id		= UCLASS_PANEL,
 	.of_match	= deckard_panel_panel_ids,
 	.ops		= &deckard_panel_panel_ops,
+	.bind		= deckard_panel_panel_bind,
 	.of_to_plat	= deckard_panel_panel_of_to_plat,
 	.probe		= deckard_panel_panel_probe,
 
