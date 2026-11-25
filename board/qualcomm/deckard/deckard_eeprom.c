@@ -343,6 +343,79 @@ static void _eeprom_load_core(void)
 		BOARD_INFO_SET(BI_MIDWALL_HEAT_PIPE_SN, &core, midwall_heat_pipe_sn);
 }
 
+static void _eeprom_ensure_locked_core(void)
+{
+	struct udevice *dev;
+	eeprom_header_t hdr;
+	unsigned offset;
+	unsigned count;
+	int ret;
+	offset = EEPROM_BOOTLOADER_ADDRESS_START;
+	
+	ret = _eeprom_get_dev("eeprom-core", &dev);
+	if (ret)
+		return;
+
+	offset = 0;
+	ret = i2c_eeprom_read(dev, EEPROM_BOOTLOADER_ADDRESS_START, (uint8_t *)&hdr, sizeof(hdr));
+
+	count = sizeof(hdr);
+
+	if( hdr.locked == EEPROM_LOCKED )
+	{
+		deckard_log("board-info: eeprom core state: locked");
+		return;
+	}
+	else
+	{
+		deckard_log("board-info: eeprom core state: unlocked");
+	}
+
+#if 0
+	deckard_log("board-info: eeprom core state: locking...");
+	hdr.locked = EEPROM_LOCKED;
+	//Todo write the header back to eeprom now!
+	ret = i2c_eeprom_write(dev->dev, offset, &hdr, count); //is this right?
+	//probably need to check checksum / magic here or something too?
+#endif	
+}
+
+static void _eeprom_ensure_locked_strap(void)
+{
+	struct udevice *dev;
+	eeprom_header_t hdr;
+	unsigned offset;
+	unsigned count;
+	int ret;
+	offset = EEPROM_STRAP_ADDRESS_START;
+
+	ret = _eeprom_get_dev("eeprom-strap-v2", &dev);
+	if (ret)
+		return;
+
+	ret = i2c_eeprom_read(dev, offset, (uint8_t *)&hdr, sizeof(hdr));
+
+	count = sizeof(hdr);
+
+	if( hdr.locked == EEPROM_LOCKED )
+	{
+		deckard_log("board-info: eeprom strap state: locked");
+		return;
+	}
+	else
+	{
+		deckard_log("board-info: eeprom strap state: unlocked");
+	}
+
+#if 0
+	deckard_log("board-info: eeprom strap state: locking...");
+	hdr.locked = EEPROM_LOCKED;
+	//Todo write the header back to eeprom now!
+	ret = i2c_eeprom_write(dev->dev, offset, &hdr, count); //is this right?
+	//probably need to check checksum / magic here or something too?
+#endif	
+}
+
 static void _eeprom_extract_strap_v2(const eeprom_strap_v2_t *strap)
 {
 	BOARD_INFO_SET(BI_STRAP_SN, strap, strap_sn);
@@ -377,7 +450,9 @@ static void _eeprom_load_strap(void)
 void deckard_eeprom_init(void)
 {
 	_eeprom_load_core();
+	_eeprom_ensure_locked_core();
 	_eeprom_load_strap();
+	_eeprom_ensure_locked_strap();
 }
 
 bool deckard_eeprom_get_wifi_mac_address(uint8_t mac[EEPROM_MAC_ADDR_LEN])
