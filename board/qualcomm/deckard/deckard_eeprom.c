@@ -183,6 +183,16 @@ static int _eeprom_get_dev(const char *alias, struct udevice **devp)
 	return 0;
 }
 
+static uint32_t _eeprom_record_len(const eeprom_version_len_t *versions, uint32_t version)
+{
+	for (unsigned int i = 0; versions[i].length; i++) {
+		if (versions[i].version == version)
+			return versions[i].length;
+	}
+
+	return 0;
+}
+
 /*
  * Read one versioned EEPROM record into @buf.
  *
@@ -200,7 +210,7 @@ static int _eeprom_load(struct udevice *dev, uint32_t offset, uint32_t magic,
 	eeprom_checksum_t calc;
 	eeprom_header_t hdr;
 	uint32_t checked_len;
-	uint32_t length = 0;
+	uint32_t length;
 	int ret;
 
 	memset(buf, 0, buf_len);
@@ -217,13 +227,7 @@ static int _eeprom_load(struct udevice *dev, uint32_t offset, uint32_t magic,
 		return -EINVAL;
 	}
 
-	for (unsigned int i = 0; versions[i].length; i++) {
-		if (versions[i].version == hdr.version) {
-			length = versions[i].length;
-			break;
-		}
-	}
-
+	length = _eeprom_record_len(versions, hdr.version);
 	if (!length) {
 		deckard_log("EEPROM %s: version %u not supported by u-boot\n", what, hdr.version);
 		return -ENOTSUPP;
