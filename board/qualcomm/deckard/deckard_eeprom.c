@@ -17,6 +17,7 @@
 #include <init.h>
 #include <i2c.h>
 #include <i2c_eeprom.h>
+#include <asm/gpio.h>
 #include <env.h>
 #include <net.h>
 #include <string.h>
@@ -108,6 +109,11 @@ static const eeprom_version_len_t s_core_versions[] = {
 	{ 4, EEPROM_CORE_V4_LENGTH }, /* DV1 */
 	{ 5, EEPROM_CORE_V5_LENGTH }, /* DV2, PV */
 	{ 0, 0                     },
+};
+
+static const eeprom_version_len_t s_vrcal_versions[] = {
+	{ 1, sizeof(eeprom_vrcal_t) }, /* PV */
+	{ 0, 0                      },
 };
 
 static const eeprom_version_len_t s_strap_v2_versions[] = {
@@ -384,10 +390,157 @@ static void _eeprom_load_strap(void)
 	_eeprom_extract_strap_v2(&s_strap);
 }
 
+/*
+ * Write @size bytes at @offset, releasing the part's write-protect line for
+ * the duration when the device tree describes one. The u-boot i2c_eeprom
+ * driver ignores wp-gpios, so without this the write is silently dropped by
+ * a protected part. WP is left asserted afterwards, as the kernel expects.
+ */
+static int _eeprom_write(struct udevice *dev, uint32_t offset, const uint8_t *buf,
+			 uint32_t size)
+{
+	struct gpio_desc wp;
+	bool have_wp;
+	int ret;
+
+	ret = gpio_request_by_name(dev, "wp-gpios", 0, &wp,
+				   GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
+	if (ret && ret != -ENOENT) {
+		deckard_log("EEPROM: could not claim wp-gpios: %d\n", ret);
+		return ret;
+	}
+	have_wp = !ret;
+
+	if (have_wp) {
+		ret = dm_gpio_set_value(&wp, 0);
+		if (ret) {
+			deckard_log("EEPROM: could not release write protect: %d\n", ret);
+			goto out_free;
+		}
+	}
+
+	ret = i2c_eeprom_write(dev, offset, buf, size);
+
+	if (have_wp)
+		dm_gpio_set_value(&wp, 1);
+out_free:
+	if (have_wp)
+		dm_gpio_free(dev, &wp);
+	return ret;
+}
+
+/*
+ * Scratch space for _eeprom_lock(), able to hold any record it is asked to
+ * lock. Static rather than on the stack, since vrcal alone is 6.6 KiB; locking
+ * only happens once, from board init, so there is never more than one user.
+ */
+static union {
+	eeprom_bootloader_t bootloader;
+	eeprom_core_t core;
+	eeprom_vrcal_t vrcal;
+	eeprom_strap_v2_t strap;
+} s_lock_buf;
+
+/*
+ * Make sure one EEPROM record is locked, mirroring eeprom_lock() in the
+ * userspace tool: the record must verify before it is touched, then its
+ * header lock byte is cleared and the checksum recomputed to match.
+ *
+ * Only the header is read when the record is already locked.
+ * A record that fails verification is left alone rather than rewritten.
+ *
+ * Like the userspace tool, any lock byte other than EEPROM_UNLOCKED counts
+ * as locked.
+ */
+static int _eeprom_lock(struct udevice *dev, uint32_t offset, uint32_t magic,
+			const eeprom_version_len_t *versions, const char *what)
+{
+	uint8_t *buf = (uint8_t *)&s_lock_buf;
+	eeprom_header_t *record = (eeprom_header_t *)buf;
+	eeprom_checksum_t checksum;
+	eeprom_header_t hdr;
+	uint32_t length;
+	int ret;
+
+	ret = i2c_eeprom_read(dev, offset, (uint8_t *)&hdr, sizeof(hdr));
+	if (ret) {
+		deckard_log("EEPROM %s: could not read header to check lock: %d\n", what, ret);
+		return ret;
+	}
+
+	if (hdr.magic_number != magic) {
+		deckard_log("EEPROM %s: not programmed, nothing to lock\n", what);
+		return 0;
+	}
+
+	if (hdr.locked != EEPROM_UNLOCKED)
+		return 0;
+
+	deckard_log("EEPROM %s: found unlocked, locking\n", what);
+
+	length = _eeprom_record_len(versions, hdr.version);
+	if (!length) {
+		deckard_log("EEPROM %s: version %u not supported, cannot lock\n", what, hdr.version);
+		return -ENOTSUPP;
+	}
+
+	/* _eeprom_load() refuses a record too long for s_lock_buf */
+	ret = _eeprom_load(dev, offset, magic, versions, buf, sizeof(s_lock_buf), what);
+	if (ret) {
+		deckard_log("EEPROM %s: failed verification, not locking\n", what);
+		return ret;
+	}
+
+	record->locked = EEPROM_LOCKED;
+	checksum = _eeprom_calculate_checksum(buf, length - sizeof(checksum));
+
+	/* Only the lock byte and the checksum change; leave the rest unwritten. */
+	ret = _eeprom_write(dev, offset + offsetof(eeprom_header_t, locked),
+			    &record->locked, sizeof(record->locked));
+	if (!ret)
+		ret = _eeprom_write(dev, offset + length - sizeof(checksum),
+				    (const uint8_t *)&checksum, sizeof(checksum));
+	if (ret) {
+		deckard_log("EEPROM %s: lock write failed: %d\n", what, ret);
+		return ret;
+	}
+
+	/* Read it back: the record must still verify and now be locked. */
+	ret = _eeprom_load(dev, offset, magic, versions, buf, sizeof(s_lock_buf), what);
+	if (!ret && record->locked != EEPROM_LOCKED)
+		ret = -EIO;
+	if (ret) {
+		deckard_log("EEPROM %s: lock did not stick: %d\n", what, ret);
+		return ret;
+	}
+
+	deckard_log("EEPROM %s: locked\n", what);
+	return 0;
+}
+
+static void _eeprom_lock_all(void)
+{
+	struct udevice *dev;
+
+	if (!_eeprom_get_dev("eeprom-core", &dev)) {
+		_eeprom_lock(dev, EEPROM_BOOTLOADER_ADDRESS_START, EEPROM_BOOTLOADER_MAGIC_NUMBER,
+			     s_bootloader_versions, "bootloader");
+		_eeprom_lock(dev, EEPROM_CORE_ADDRESS_START, EEPROM_CORE_MAGIC_NUMBER,
+			     s_core_versions, "core");
+		_eeprom_lock(dev, EEPROM_VRCAL_ADDRESS_START, EEPROM_VRCAL_MAGIC_NUMBER,
+			     s_vrcal_versions, "vrcal");
+	}
+
+	if (!_eeprom_get_dev("eeprom-strap-v2", &dev))
+		_eeprom_lock(dev, EEPROM_STRAP_ADDRESS_START, EEPROM_STRAP_V2_MAGIC_NUMBER,
+			     s_strap_v2_versions, "strap");
+}
+
 void deckard_eeprom_init(void)
 {
 	_eeprom_load_core();
 	_eeprom_load_strap();
+	_eeprom_lock_all();
 }
 
 bool deckard_eeprom_get_wifi_mac_address(uint8_t mac[EEPROM_MAC_ADDR_LEN])
