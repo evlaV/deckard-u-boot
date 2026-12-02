@@ -1,5 +1,6 @@
 #include <dm.h>
 #include <i2c.h>
+#include <linux/delay.h>
 #include <linux/printk.h>
 #include <power/pmic.h>
 #include <power/max17320_fg.h>
@@ -48,6 +49,41 @@ static int max17320_read(struct udevice *dev, uint reg, uint8_t *buff, int len)
 	return ret;
 }
 
+#define MAX17320_READ_RETRIES		3
+#define MAX17320_RETRY_DELAY_MS		1
+
+static int max17320_probe(struct udevice *dev)
+{
+	u16 val;
+	int ret;
+	int i;
+
+	// Check for the device; retry in case it NAKs
+	for (i = 0; i < MAX17320_READ_RETRIES; i++) {
+		ret = max17320_read(dev, VERSION_REG, (uint8_t *)&val, 2);
+		if (!ret)
+			break;
+
+		debug("max17320 VERSION_REG read attempt %d/%d failed: %d\n",
+		      i + 1, MAX17320_READ_RETRIES, ret);
+
+		if (i < MAX17320_READ_RETRIES - 1)
+			mdelay(MAX17320_RETRY_DELAY_MS);
+	}
+
+	if (ret) {
+		debug("max17320 VERSION_REG read failed after %d attempts\n",
+		      MAX17320_READ_RETRIES);
+		return -ENODEV;
+	}
+
+	if (val != 0x4209 && val != 0x420A && val != 0x420B) {
+		debug("max17320 unknown VERSION_REG 0x%04x\n", val);
+		return -ENODEV;
+	}
+
+	return 0;
+}
 static struct dm_pmic_ops max17320_ops = {
 	.reg_count = max17320_reg_count,
 	.read	= max17320_read,
@@ -60,8 +96,9 @@ static const struct udevice_id max17320_ids[] = {
 };
 
 U_BOOT_DRIVER(pmic_max17320) = {
-	.name		= "max17320_fg",
-	.id		= UCLASS_PMIC,
-	.of_match	= max17320_ids,
-	.ops		= &max17320_ops,
+	.name     = "max17320_fg",
+	.id       = UCLASS_PMIC,
+	.of_match = max17320_ids,
+	.ops      = &max17320_ops,
+	.probe    = max17320_probe,
 };
