@@ -425,7 +425,7 @@ void env_set_default(const char *s, int flags)
 	char * target_default_environment = default_spl_environment;
 	size_t target_default_env_size = sizeof(default_spl_environment);
 #else
-	char * target_default_environment = default_environment;
+	const char * target_default_environment = default_environment;
 	size_t target_default_env_size = sizeof(default_environment);
 #endif
 	bool load_failed = false;
