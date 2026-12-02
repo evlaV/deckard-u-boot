@@ -425,6 +425,14 @@ int deckard_setup_devices( deckard_devices_t * pdevices )
 		nerror = 1;
 	}
 
+	// Find boulder's northgate silego (optional, only present with a Boulder headstrap)
+	ret = pmic_get("pmic@18", &pdevices->boulder_northgate);
+	if (ret != 0)
+	{
+		pdevices->boulder_northgate = NULL;
+		deckard_log("Boulder northgate not found\n");
+	}
+    
 	// Power button
 	ret = button_get_by_label( "Power Button", &pdevices->btn_power );
 	if (ret != 0) {
