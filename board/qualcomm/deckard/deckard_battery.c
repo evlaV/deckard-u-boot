@@ -1,4 +1,3 @@
-
 #include <fs.h>
 #include <command.h>
 #include <linux/delay.h>
@@ -7,15 +6,47 @@
 #include "pm8550b.h"
 #include "pmk8550.h"
 #include "smb1510.h"
-#include "power/max17320_fg.h"
+#include <power/max17320_fg.h>
+#include <power/northgate_hotswap.h>
 #include <sysreset.h>
 
 #include "deckard.h"
 #include "deckard_battery.h"
 #include "deckard_log.h"
 
-#define BATTERY_MIN_BOOT_VOLTAGE 7200
-#define BATTERY_DEAD_VOLTAGE     6000
+#define BATTERY_MIN_BOOT_VOLTAGE    7200
+#define BATTERY_DEAD_VOLTAGE        6000
+
+#define BOULDER_SWITCH_SETTLE_MS    100
+
+typedef enum
+{
+	BATTERY_FG_READ_ERROR,
+	BATTERY_OK_TO_BOOT,
+	BATTERY_NOT_OK_TO_BOOT,
+} battery_state_t;
+
+typedef enum
+{
+	INT,
+	EXT,
+	BATT_CNT,
+} battery_id_t;
+
+#define MAX_FUEL_GAUGE_BAD_READ_CNT    5
+
+static const char * const state_str[] =
+{
+	[BATTERY_FG_READ_ERROR]  = "READ ERROR",
+	[BATTERY_OK_TO_BOOT]     = "OK",
+	[BATTERY_NOT_OK_TO_BOOT] = "LOW",
+};
+static const char * const battery_str[] =
+{
+	[BATTERY_UNKNOWN]  = "unknown",
+	[BATTERY_INTERNAL] = "internal",
+	[BATTERY_EXTERNAL] = "external",
+};
 
 /**
  * sign_extend32 - sign extend a 32-bit value using specified bit as sign-bit
@@ -31,6 +62,48 @@ static __always_inline __s32 sign_extend32(__u32 value, int index)
 }
 
 static void deckard_battery_enable_charging(struct udevice *pm8550b);
+
+/*
+ * Read both fuel gauges and identify which battery is powering the system.
+ * Read-only: no battery switching or charger changes happen here.
+ *
+ * A gauge that fails MAX_FUEL_GAUGE_BAD_READ_CNT reads in a row is given up on
+ * (treated as absent) until it reads successfully again.
+ */
+static battery_state_t deckard_battery_read_state( deckard_devices_t *p_devices, battery_id_t batt_id, bool check_soc )
+{
+	static uint8_t read_error_cnt[BATT_CNT] = { 0 };
+
+	struct udevice *p_northgate = p_devices->boulder_northgate;
+	struct udevice *p_max17320 = (batt_id == INT) ? p_devices->max17320 : p_devices->max17320_external;
+
+	// Give up, the device isn't there/not responding
+	if (!p_max17320 || ( read_error_cnt[batt_id] >= MAX_FUEL_GAUGE_BAD_READ_CNT ) )
+		return BATTERY_FG_READ_ERROR;
+
+	int soc = check_soc ? deckard_battery_get_capacity( p_max17320 ) : BATTERY_MIN_BOOT_SOC;
+	int ocv = deckard_battery_get_vfocv( p_max17320 );
+	const char *name = ( batt_id == EXT ) ? "external" : "internal";
+
+	if ( ocv < 0 || soc < 0 )
+	{
+		read_error_cnt[batt_id]++;
+		deckard_log("WARN: %s fuel gauge read error (%u/%u)\n", name, read_error_cnt[batt_id], MAX_FUEL_GAUGE_BAD_READ_CNT);
+		if (read_error_cnt[batt_id] == MAX_FUEL_GAUGE_BAD_READ_CNT)
+			deckard_log("ERR: %s fuel gauge hit max read error counts, giving up\n", name);
+
+		return BATTERY_FG_READ_ERROR;
+	}
+
+	if ( read_error_cnt[batt_id] )
+		deckard_log("%s fuel gauge read recovered after %u errors\n", name, read_error_cnt[batt_id]);
+	read_error_cnt[batt_id] = 0;
+
+	if ( soc < BATTERY_MIN_BOOT_SOC || ocv < OCV_BOOT_VOLTAGE )
+		return BATTERY_NOT_OK_TO_BOOT;
+
+	return BATTERY_OK_TO_BOOT;
+}
 
 #if 0
 typedef int (*printf_func_t)(const char *, ...);
@@ -56,16 +129,16 @@ typedef struct {
 } dbr_pointer_table_t;
 
 static dbr_pointer_table_t s_pointer_table = {
-    .printf_func               = printf,
-    .udelay_func               = udelay,
-    .pmic_pmk8550              = NULL,
-    .pmic_pm8550b              = NULL,
-    .spmi_write_func           = pmic_reg_write,
-    .spmi_masked_write_func    = pmic_clrsetbits,
-    .spmi_read_func            = pmic_reg_read,
-    .smb1510_write_func        = smb1510_write,
-    .smb1510_masked_write_func = smb1510_masked_write,
-    .smb1510_read_func         = smb1510_read,
+	.printf_func               = printf,
+	.udelay_func               = udelay,
+	.pmic_pmk8550              = NULL,
+	.pmic_pm8550b              = NULL,
+	.spmi_write_func           = pmic_reg_write,
+	.spmi_masked_write_func    = pmic_clrsetbits,
+	.spmi_read_func            = pmic_reg_read,
+	.smb1510_write_func        = smb1510_write,
+	.smb1510_masked_write_func = smb1510_masked_write,
+	.smb1510_read_func         = smb1510_read,
 };
 
 static int deckard_battery_load_recovery_program(void)
@@ -103,16 +176,66 @@ static int deckard_battery_run_recovery_program(void)
 }
 #endif
 
-void deckard_battery_prep_for_boot(struct udevice *pmk8550, struct udevice *pm8550b, struct udevice *max17320)
+/*
+ * Boulder's battery selection is left alone unless the active battery can't boot the system
+ * and the other one can, in which case the system is switched over here, before charging
+ * is (re)enabled. The charger only charges the active battery, no cross charging.
+ *
+ * The switch decision uses SOC + OCV, matching the deckard_battery_ok_for_userspace() check
+ */
+void deckard_battery_prep_for_boot( deckard_devices_t *p_devices )
 {
-	int             ret;
-	uint16_t        battery_mv;
-	// int				soc;
-	// struct udevice *led_red = NULL;
-	// struct udevice *led_green = NULL;
-	// struct udevice *led_blue = NULL;
+	struct udevice *pmk8550 = p_devices->pmk8550;
+	struct udevice *pm8550b = p_devices->pm8550b;
+	struct udevice *p_northgate = p_devices->boulder_northgate;
+	battery_t active_battery = BATTERY_UNKNOWN;
 
-	/* Get Battery Voltage to Check for UVLO */
+	// If on boulder, identify which battery is powering the system
+	if (p_northgate)
+	{
+		battery_state_t batt_states[BATT_CNT];
+		batt_states[INT] = deckard_battery_read_state( p_devices, INT, true );
+		batt_states[EXT] = deckard_battery_read_state( p_devices, EXT, true );
+		active_battery = northgate_hotswap_get_active_battery( p_northgate );
+
+		// See if a switch is necessary
+		battery_t battery_to_switch_to = BATTERY_NONE;
+		if ( ( active_battery == BATTERY_INTERNAL ) && ( batt_states[INT] != BATTERY_OK_TO_BOOT ) && ( batt_states[EXT] == BATTERY_OK_TO_BOOT ) )
+			battery_to_switch_to = BATTERY_EXTERNAL;
+
+		if ( ( active_battery == BATTERY_EXTERNAL ) && ( batt_states[INT] == BATTERY_OK_TO_BOOT ) && ( batt_states[EXT] != BATTERY_OK_TO_BOOT ) )
+			battery_to_switch_to = BATTERY_INTERNAL;
+
+		if ( battery_to_switch_to != BATTERY_NONE )
+		{
+			deckard_log( "Boulder: active %s battery is %s, %s battery is OK, switching\n",
+						 battery_str[active_battery],
+						 state_str[batt_states[( active_battery == BATTERY_EXTERNAL ) ? EXT : INT]],
+						 battery_str[battery_to_switch_to] );
+
+			// Charging may already be enabled on entry. Turn it off during the switch
+			if ( pm8550b_enable_charging( pm8550b, false ) )
+			{
+				deckard_log( "Boulder: failed to disable charging, not switching battery\n" );
+			}
+			else
+			{
+				int retv = northgate_hotswap_select_battery( p_northgate, battery_to_switch_to );
+				mdelay( BOULDER_SWITCH_SETTLE_MS );
+
+				deckard_log( "Boulder: switch to %s battery %s (%d)\n",
+							 battery_str[battery_to_switch_to], ( retv ) ? "failed" : "done", retv );
+			}
+
+			active_battery = northgate_hotswap_get_active_battery( p_northgate );
+			deckard_log( "Boulder: active battery is now %s\n", battery_str[active_battery] );
+		}
+	}
+
+	int ret;
+	uint16_t battery_mv;
+
+	// Get Battery Voltage to Check for UVLO
 	ret = pmk8550_get_battery_voltage(pmk8550, &battery_mv);
 	if (ret < 0) {
 		deckard_log("Failed to read battery voltage\n");
@@ -120,9 +243,13 @@ void deckard_battery_prep_for_boot(struct udevice *pmk8550, struct udevice *pm85
 		goto complete;
 	}
 
-	deckard_log("Battery: %d mV\n", battery_mv);
+	if (p_northgate)
+		deckard_log("Battery: %d mV (source: %s)\n", battery_mv, battery_str[active_battery]);
+	else
+		deckard_log("Battery: %d mV\n", battery_mv);
+
 #if 0
-	soc = deckard_battery_get_capacity(max17320);
+	soc = deckard_battery_get_capacity(p_devices->max17320);
 	if ( soc >= 0 ) {
 		deckard_log("Battery: %d %%\n", soc);
 		if (soc >= BATTERY_MIN_BOOT_SOC) {
@@ -156,6 +283,7 @@ void deckard_battery_prep_for_boot(struct udevice *pmk8550, struct udevice *pm85
 		deckard_log("Attempting to boot anyway!\n");
 		goto complete;
 	}
+
 #endif
 
 complete:
@@ -228,60 +356,80 @@ bool deckard_battery_is_charging_enabled(struct udevice *pm8550b)
 	return pm8550b_is_charging_enabled(pm8550b);
 }
 
-int deckard_battery_ok_for_userspace( struct udevice *max17320_primary, struct udevice *max17320_external )
+/*
+ * The boot decision follows the battery that is actually powering the system.
+ * This is a read-only check; any battery switching happens in deckard_battery_prep_for_boot().
+ *
+ *  > No external pack, internal OK                            -  Boot
+ *  > No external pack, internal gauge missing or unreadable   -  Boot (fail open)
+ *  > No external pack, internal too low                       -  Don’t boot
+ *  > On internal, internal gauge error                        -  Boot (fail open)
+ *  > On internal, too low                                     -  Don’t boot
+ *  > On external, too low                                     -  Don’t boot
+ *  > External gauge present, active battery unknown           -  Boot if either battery is known OK
+*/
+static bool deckard_ok_for_boot( deckard_devices_t *p_devices, bool check_soc )
 {
-	if ( !max17320_primary )
-		return true; // error should fail in direction of allow booting
-
-	// state of charge on primary
+	struct udevice *p_northgate = p_devices->boulder_northgate;
+	struct udevice *p_max17320[] =
 	{
-		int soc = deckard_battery_get_capacity( max17320_primary );
-		int ocv = deckard_battery_get_vfocv( max17320_primary );
-		if ( soc < 0 || ocv < 0 )
-			return true; // error on primary fail in direction of allow booting
+		[INT] = p_devices->max17320,
+		[EXT] = p_devices->max17320_external,
+	};
 
-		if ( soc >= BATTERY_MIN_BOOT_SOC && ocv > OCV_BOOT_VOLTAGE )
-			return true;
+	battery_state_t batt_states[BATT_CNT] = {BATTERY_FG_READ_ERROR, BATTERY_FG_READ_ERROR};
+	battery_t	   active_battery		= BATTERY_UNKNOWN;
+
+	// Identify which battery is powering the system & if a switch is needed
+	batt_states[INT] = deckard_battery_read_state( p_devices, INT, check_soc );
+	if (p_northgate)
+	{
+		batt_states[EXT] = deckard_battery_read_state( p_devices, EXT, check_soc );
+		active_battery = northgate_hotswap_get_active_battery( p_northgate );
+	}
+	else if (p_devices->max17320_external == NULL)
+	{
+		active_battery = BATTERY_INTERNAL; // No nortgate or external fuel gauge, assume internal
 	}
 
-	if ( max17320_external )
+	bool ok_to_boot = false;
+	ok_to_boot |= ( active_battery == BATTERY_INTERNAL ) && ( ( batt_states[INT] == BATTERY_OK_TO_BOOT ) || ( batt_states[INT] == BATTERY_FG_READ_ERROR ) );
+	ok_to_boot |= ( active_battery == BATTERY_EXTERNAL ) && ( batt_states[EXT] == BATTERY_OK_TO_BOOT );
+	ok_to_boot |= ( active_battery == BATTERY_UNKNOWN )  && ( ( batt_states[INT] == BATTERY_OK_TO_BOOT ) || ( batt_states[EXT] == BATTERY_OK_TO_BOOT ) );
+
+	// Log the result, but only when something changed since the last call
+	static int last_summary[2] = { -1, -1 };
+	int summary = batt_states[INT] | ( batt_states[EXT] << 4 ) | ( active_battery << 8 ) | ( ok_to_boot << 12 ) |
+				  ( ( p_max17320[INT] != NULL ) << 13 ) | ( ( p_max17320[EXT] != NULL ) << 14 ) | ( ( p_northgate != NULL ) << 15 );
+	if ( summary != last_summary[check_soc ? 1 : 0] )
 	{
-		int soc = deckard_battery_get_capacity( max17320_external );
-		int ocv = deckard_battery_get_vfocv( max17320_external );
-		if ( soc < 0 || ocv < 0 )
-			return false;  // Error on external shouldnt allow booting
-		if ( soc >= BATTERY_MIN_BOOT_SOC && ocv > OCV_BOOT_VOLTAGE )
-			return true;
+		last_summary[check_soc ? 1 : 0] = summary;
+		deckard_log( "Boot check (%s): internal=%s external=%s northgate=%s active=%s -> %s\n",
+					 check_soc ? "soc+ocv" : "ocv",
+					 p_max17320[INT] ? state_str[batt_states[INT]] : "absent",
+					 p_max17320[EXT] ? state_str[batt_states[EXT]] : "absent",
+					 p_northgate ? "present" : "absent",
+					 battery_str[active_battery],
+					 ok_to_boot ? "OK to boot" : "NOT OK to boot" );
 	}
 
-	return false;
+	return ok_to_boot;
 }
 
-int deckard_battery_ok_for_dsp( struct udevice *max17320_primary, struct udevice *max17320_external )
+bool deckard_battery_ok_for_userspace( deckard_devices_t *p_devices )
 {
-	if ( !max17320_primary )
-		return true; // error should fail in direction of allow booting
+	// state of charge and VF OCV of the active battery
+	return deckard_ok_for_boot( p_devices, true );
+}
 
+bool deckard_battery_ok_for_dsp( deckard_devices_t *p_devices )
+{
 	// VF OCV must be above boot voltage to survive charging pause and PD Negotiation.
 	// ADSP controls high charging mode. prior to ADSP being initialized, it's still
 	// capable of charging in lower (typically 5V@1A) mode.
-
-	{
-		int ocv = deckard_battery_get_vfocv( max17320_primary );
-		if ( ocv > OCV_BOOT_VOLTAGE || ocv < 0 )
-			return true;
-	}
-
-	if ( max17320_external )
-	{
-		int ocv = deckard_battery_get_vfocv( max17320_external );
-		if ( ocv > OCV_BOOT_VOLTAGE )
-			return true;
-	}
-
-	return false;
+	return deckard_ok_for_boot( p_devices, false );
 }
- 
+
 int deckard_spl_battery_charging_setup(uint16_t * battery_voltage)
 {
 	int             ret;
