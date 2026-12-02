@@ -194,6 +194,39 @@ static uint32_t _eeprom_record_len(const eeprom_version_len_t *versions, uint32_
 }
 
 /*
+ * The GENI i2c driver allows a whole transfer I2C_TIMEOUT_MS (100 ms) to
+ * complete. At the 100 kHz standard rate that is roughly 1 KiB, so a record as
+ * long as vrcal (6.6 KiB) times out when read in one transfer. 256 bytes take
+ * about 23 ms at 100 kHz.
+ */
+#define EEPROM_READ_CHUNK	256
+
+/*
+ * Read @len bytes at @offset into @buf, in pieces that each complete well
+ * inside the i2c driver's per-transfer timeout.
+ */
+static int _eeprom_read(struct udevice *dev, uint32_t offset, uint8_t *buf,
+			uint32_t len, const char *what)
+{
+	uint32_t done;
+	uint32_t n;
+	int ret;
+
+	for (done = 0; done < len; done += n) {
+		n = min_t(uint32_t, len - done, EEPROM_READ_CHUNK);
+
+		ret = i2c_eeprom_read(dev, offset + done, buf + done, n);
+		if (ret) {
+			deckard_log("EEPROM %s: could not read %u bytes at 0x%x: %d\n",
+				    what, n, offset + done, ret);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+/*
  * Read one versioned EEPROM record into @buf.
  *
  * A record's length depends on the version in its header, and the two byte
@@ -239,11 +272,9 @@ static int _eeprom_load(struct udevice *dev, uint32_t offset, uint32_t magic,
 		return -ENOSPC;
 	}
 
-	ret = i2c_eeprom_read(dev, offset, buf, length);
-	if (ret) {
-		deckard_log("EEPROM %s: could not read %u bytes: %d\n", what, length, ret);
+	ret = _eeprom_read(dev, offset, buf, length, what);
+	if (ret)
 		return ret;
-	}
 
 	checked_len = length - sizeof(eeprom_checksum_t);
 	memcpy(&stored, (const uint8_t *)buf + checked_len, sizeof(stored));
