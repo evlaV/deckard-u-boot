@@ -31,6 +31,18 @@
 #define EEPROM_VENDOR_SN_STRING_LEN        (31)
 #define EEPROM_CONFIG_STRING_LEN           (32)
 
+// VRCAL DATA //
+// VR calibration blobs at the top of the 8 KiB core part. u-boot never reads
+// the payload; the layout is mirrored only so the record can be locked.
+#define EEPROM_VRCAL_MAGIC_NUMBER          (0x5652434C)
+#define EEPROM_VRCAL_ADDRESS_START         (0x600)
+#define EEPROM_CORE_END                    (0x2000)
+// Every binary blob carries a 2 byte length in front of its payload
+#define EEPROM_BINARY_DATA_LENGTH_HEADER   (2)
+#define EEPROM_VRCAL_DEVICE_CONFIG_LEN     (2145 + EEPROM_BINARY_DATA_LENGTH_HEADER)
+#define EEPROM_VRCAL_XRSERVICE_LEN         (3065 + EEPROM_BINARY_DATA_LENGTH_HEADER)
+#define EEPROM_VRCAL_EYETRACKING_LEN       (1426 + EEPROM_BINARY_DATA_LENGTH_HEADER)
+
 // STRAP DATA //
 // Only the EV3.3-onwards strap part is supported ("v2": 8 bit addressing, 256
 // bytes, i2c 0x51). The pre-EV3.3 layout on 0x50 used a different magic number
@@ -171,6 +183,27 @@ _Static_assert(EEPROM_CORE_V4_LENGTH == 274, "core v4 record length changed");
 _Static_assert(EEPROM_CORE_V5_LENGTH == 277, "core v5 record length changed");
 _Static_assert(EEPROM_CORE_ADDRESS_START + sizeof(eeprom_core_t) <= 0x300,
 	       "core record overruns the region reserved for it");
+
+// VR calibration partition, version 1 (PV).
+typedef struct
+{
+    eeprom_header_t hdr;
+
+    uint8_t device_config[EEPROM_VRCAL_DEVICE_CONFIG_LEN];
+    uint8_t device_config_valid;
+
+    uint8_t xrservice[EEPROM_VRCAL_XRSERVICE_LEN];
+    uint8_t xrservice_valid;
+
+    uint8_t eyetracking[EEPROM_VRCAL_EYETRACKING_LEN];
+    uint8_t eyetracking_valid;
+
+    eeprom_checksum_t checksum;
+} __attribute__((packed)) eeprom_vrcal_t;
+
+_Static_assert(sizeof(eeprom_vrcal_t) == 6656, "vrcal v1 record length changed");
+_Static_assert(EEPROM_VRCAL_ADDRESS_START + sizeof(eeprom_vrcal_t) <= EEPROM_CORE_END,
+	       "vrcal record overruns the core EEPROM");
 
 // Strap partition, v2 layout (header version 1). Must stay under 256 bytes.
 typedef struct
