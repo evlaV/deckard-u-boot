@@ -245,29 +245,26 @@ bool deckard_battery_is_charging_enabled(struct udevice *pm8550b)
 
 int deckard_battery_ok_for_userspace( deckard_devices_t *p_devices )
 {
-	struct udevice *max17320_primary = p_devices->max17320;
-	struct udevice *max17320_external = p_devices->max17320_external;
+	struct udevice *p_max17320 = p_devices->max17320;
+	struct udevice *p_northgate = p_devices->boulder_northgate;
 
-	if ( !max17320_primary )
-		return true; // error should fail in direction of allow booting
-
-	// state of charge on primary
+	// Boulder: consideration for boot should be against only the battery is actually
+	// powering the system. The other inactive battery may be sufficiently charged,
+	// but the system may still brown out if the active battery is to low
+	if ( p_northgate && ( northgate_hotswap_get_active_battery( p_northgate ) == BATTERY_EXTERNAL ) )
 	{
-		int soc = deckard_battery_get_capacity( max17320_primary );
-		int ocv = deckard_battery_get_vfocv( max17320_primary );
-		if ( soc < 0 || ocv < 0 )
-			return true; // error on primary fail in direction of allow booting
-
-		if ( soc >= BATTERY_MIN_BOOT_SOC && ocv > OCV_BOOT_VOLTAGE )
-			return true;
+		p_max17320 = p_devices->max17320_external;
 	}
 
-	if ( max17320_external )
+	if ( !p_max17320 )
+		return true; // error should fail in direction of allow booting
+
 	{
-		int soc = deckard_battery_get_capacity( max17320_external );
-		int ocv = deckard_battery_get_vfocv( max17320_external );
+		int soc = deckard_battery_get_capacity( p_max17320 );
+		int ocv = deckard_battery_get_vfocv( p_max17320 );
 		if ( soc < 0 || ocv < 0 )
-			return false;  // Error on external shouldnt allow booting
+			return true; // error should fail in direction of allow booting
+
 		if ( soc >= BATTERY_MIN_BOOT_SOC && ocv > OCV_BOOT_VOLTAGE )
 			return true;
 	}
@@ -277,26 +274,26 @@ int deckard_battery_ok_for_userspace( deckard_devices_t *p_devices )
 
 int deckard_battery_ok_for_dsp( deckard_devices_t *p_devices )
 {
-	struct udevice *max17320_primary = p_devices->max17320;
-	struct udevice *max17320_external = p_devices->max17320_external;
+	struct udevice *p_max17320 = p_devices->max17320;
+	struct udevice *p_northgate = p_devices->boulder_northgate;
 
-	if ( !max17320_primary )
+	// Boulder: consideration for boot should be against only the battery is actually
+	// powering the system. The other inactive battery may be sufficiently charged,
+	// but the system may still brown out if the active battery is to low
+	if ( p_northgate && ( northgate_hotswap_get_active_battery( p_northgate ) == BATTERY_EXTERNAL ) )
+	{
+		p_max17320 = p_devices->max17320_external;
+	}
+
+	if ( !p_max17320 )
 		return true; // error should fail in direction of allow booting
 
 	// VF OCV must be above boot voltage to survive charging pause and PD Negotiation.
 	// ADSP controls high charging mode. prior to ADSP being initialized, it's still
 	// capable of charging in lower (typically 5V@1A) mode.
-
 	{
-		int ocv = deckard_battery_get_vfocv( max17320_primary );
+		int ocv = deckard_battery_get_vfocv( p_max17320 );
 		if ( ocv > OCV_BOOT_VOLTAGE || ocv < 0 )
-			return true;
-	}
-
-	if ( max17320_external )
-	{
-		int ocv = deckard_battery_get_vfocv( max17320_external );
-		if ( ocv > OCV_BOOT_VOLTAGE )
 			return true;
 	}
 
