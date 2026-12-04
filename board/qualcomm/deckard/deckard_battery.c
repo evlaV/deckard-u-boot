@@ -1,4 +1,3 @@
-
 #include <fs.h>
 #include <command.h>
 #include <linux/delay.h>
@@ -7,7 +6,8 @@
 #include "pm8550b.h"
 #include "pmk8550.h"
 #include "smb1510.h"
-#include "power/max17320_fg.h"
+#include <power/max17320_fg.h>
+#include <power/northgate_hotswap.h>
 #include <sysreset.h>
 
 #include "deckard.h"
@@ -16,6 +16,13 @@
 
 #define BATTERY_MIN_BOOT_VOLTAGE 7200
 #define BATTERY_DEAD_VOLTAGE     6000
+
+static const char * const battery_str[] =
+{
+	[BATTERY_UNKNOWN]  = "unknown",
+	[BATTERY_INTERNAL] = "internal",
+	[BATTERY_EXTERNAL] = "external",
+};
 
 /**
  * sign_extend32 - sign extend a 32-bit value using specified bit as sign-bit
@@ -56,16 +63,16 @@ typedef struct {
 } dbr_pointer_table_t;
 
 static dbr_pointer_table_t s_pointer_table = {
-    .printf_func               = printf,
-    .udelay_func               = udelay,
-    .pmic_pmk8550              = NULL,
-    .pmic_pm8550b              = NULL,
-    .spmi_write_func           = pmic_reg_write,
-    .spmi_masked_write_func    = pmic_clrsetbits,
-    .spmi_read_func            = pmic_reg_read,
-    .smb1510_write_func        = smb1510_write,
-    .smb1510_masked_write_func = smb1510_masked_write,
-    .smb1510_read_func         = smb1510_read,
+	.printf_func               = printf,
+	.udelay_func               = udelay,
+	.pmic_pmk8550              = NULL,
+	.pmic_pm8550b              = NULL,
+	.spmi_write_func           = pmic_reg_write,
+	.spmi_masked_write_func    = pmic_clrsetbits,
+	.spmi_read_func            = pmic_reg_read,
+	.smb1510_write_func        = smb1510_write,
+	.smb1510_masked_write_func = smb1510_masked_write,
+	.smb1510_read_func         = smb1510_read,
 };
 
 static int deckard_battery_load_recovery_program(void)
@@ -103,14 +110,14 @@ static int deckard_battery_run_recovery_program(void)
 }
 #endif
 
-void deckard_battery_prep_for_boot(struct udevice *pmk8550, struct udevice *pm8550b, struct udevice *max17320)
+void deckard_battery_prep_for_boot( deckard_devices_t *p_devices )
 {
-	int             ret;
-	uint16_t        battery_mv;
-	// int				soc;
-	// struct udevice *led_red = NULL;
-	// struct udevice *led_green = NULL;
-	// struct udevice *led_blue = NULL;
+	struct udevice *pmk8550 = p_devices->pmk8550;
+	struct udevice *pm8550b = p_devices->pm8550b;
+	struct udevice *p_northgate = p_devices->boulder_northgate;
+
+	int ret;
+	uint16_t battery_mv;
 
 	/* Get Battery Voltage to Check for UVLO */
 	ret = pmk8550_get_battery_voltage(pmk8550, &battery_mv);
@@ -120,9 +127,17 @@ void deckard_battery_prep_for_boot(struct udevice *pmk8550, struct udevice *pm85
 		goto complete;
 	}
 
-	deckard_log("Battery: %d mV\n", battery_mv);
+	// If on boulder, identify which battery is powering the system
+	if (p_northgate)
+	{
+		battery_t active_battery = northgate_hotswap_get_active_battery( p_northgate );
+		deckard_log("Battery: %d mV (source: %s)\n", battery_mv, battery_str[active_battery]);
+	}
+	else
+		deckard_log("Battery: %d mV\n", battery_mv);
+
 #if 0
-	soc = deckard_battery_get_capacity(max17320);
+	soc = deckard_battery_get_capacity(p_devices->max17320);
 	if ( soc >= 0 ) {
 		deckard_log("Battery: %d %%\n", soc);
 		if (soc >= BATTERY_MIN_BOOT_SOC) {
@@ -228,8 +243,11 @@ bool deckard_battery_is_charging_enabled(struct udevice *pm8550b)
 	return pm8550b_is_charging_enabled(pm8550b);
 }
 
-int deckard_battery_ok_for_userspace( struct udevice *max17320_primary, struct udevice *max17320_external )
+int deckard_battery_ok_for_userspace( deckard_devices_t *p_devices )
 {
+	struct udevice *max17320_primary = p_devices->max17320;
+	struct udevice *max17320_external = p_devices->max17320_external;
+
 	if ( !max17320_primary )
 		return true; // error should fail in direction of allow booting
 
@@ -257,8 +275,11 @@ int deckard_battery_ok_for_userspace( struct udevice *max17320_primary, struct u
 	return false;
 }
 
-int deckard_battery_ok_for_dsp( struct udevice *max17320_primary, struct udevice *max17320_external )
+int deckard_battery_ok_for_dsp( deckard_devices_t *p_devices )
 {
+	struct udevice *max17320_primary = p_devices->max17320;
+	struct udevice *max17320_external = p_devices->max17320_external;
+
 	if ( !max17320_primary )
 		return true; // error should fail in direction of allow booting
 
