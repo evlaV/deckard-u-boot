@@ -48,9 +48,7 @@ static void deckard_select_boot_battery( deckard_devices_t *p_devices )
 	struct udevice *p_northgate = p_devices->boulder_northgate;
 
 	if ( !p_northgate || !p_devices->max17320 || !p_devices->max17320_external )
-	{
 		return;
-	}
 
 	battery_t active_battery = northgate_hotswap_get_active_battery( p_northgate );
 	battery_t inactive_battery = ( active_battery == BATTERY_INTERNAL ? BATTERY_EXTERNAL : BATTERY_INTERNAL );
@@ -121,11 +119,7 @@ void deckard_battery_prep_for_boot( deckard_devices_t *p_devices )
 	int ret;
 	uint16_t battery_mv;
 
-	if ( p_northgate )
-	{
-		// Note: Switching batteries disables charging.  Re-enabled below in 'complete'
-		deckard_select_boot_battery( p_devices );
-	}
+	deckard_select_boot_battery( p_devices );
 
 	// Get Battery Voltage to Check for UVLO
 	// Note: pmk8550_get_battery_voltage returns the voltage level for whichever
