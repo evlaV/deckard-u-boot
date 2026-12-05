@@ -40,77 +40,6 @@ static __always_inline __s32 sign_extend32(__u32 value, int index)
 
 static void deckard_battery_enable_charging(struct udevice *pm8550b);
 
-#if 0
-typedef int (*printf_func_t)(const char *, ...);
-typedef void (*udelay_func_t)(unsigned long);
-typedef int (*pmic_write_t)(struct udevice *, uint reg, uint value);
-typedef int (*pmic_masked_write_t)(struct udevice *, uint reg, uint mask, uint value);
-typedef int (*pmic_read_t)(struct udevice *, uint reg);
-
-/// @brief  dead battery recovery pointer table that is shared with dead battery recovery program.
-///         Hopefully it is obvious that they must match
-typedef struct {
-	printf_func_t       printf_func;
-	udelay_func_t       udelay_func;
-	struct udevice     *pmic_pmk8550;
-	struct udevice     *pmic_pm8550b;
-	pmic_write_t        spmi_write_func;
-	pmic_masked_write_t spmi_masked_write_func;
-	pmic_read_t         spmi_read_func;
-	pmic_write_t        smb1510_write_func;
-	pmic_masked_write_t smb1510_masked_write_func;
-	pmic_read_t         smb1510_read_func;
-
-} dbr_pointer_table_t;
-
-static dbr_pointer_table_t s_pointer_table = {
-	.printf_func               = printf,
-	.udelay_func               = udelay,
-	.pmic_pmk8550              = NULL,
-	.pmic_pm8550b              = NULL,
-	.spmi_write_func           = pmic_reg_write,
-	.spmi_masked_write_func    = pmic_clrsetbits,
-	.spmi_read_func            = pmic_reg_read,
-	.smb1510_write_func        = smb1510_write,
-	.smb1510_masked_write_func = smb1510_masked_write,
-	.smb1510_read_func         = smb1510_read,
-};
-
-static int deckard_battery_load_recovery_program(void)
-{
-	#define DEVPARTMAXLEN 16
-	#define LOADADDRMAXLEN 20
-
-	int  argc = 5;
-	char *argv[5];
-	char arg0[] = "do_the_dew";
-	char arg1[] = "scsi";
-	char arg2[DEVPARTMAXLEN];  //e.g. "1:d"
-	char arg3[LOADADDRMAXLEN]; //e.g. "0xa7000000"
-	char arg4[] = "dead_battery_recovery.bin";
-
-	strncpy(arg2, deckard_get_fw_part(), DEVPARTMAXLEN); //this returns 1:d for example
-	snprintf(arg3, LOADADDRMAXLEN, "0x%x", CONFIG_SYS_LOAD_ADDR); //this returns 1:d for example
-
-	argv[0]=arg0;
-	argv[1]=arg1;
-	argv[2]=arg2;
-	argv[3]=arg3;
-	argv[4]=arg4;
-
-	deckard_log("loading dead battery program with args: %s, %s, %s, %s, %s\n",argv[0],argv[1],argv[2],argv[3],argv[4]);
-	return do_load(NULL, 0, argc, argv, FS_TYPE_EROFS);
-}
-
-static int deckard_battery_run_recovery_program(void)
-{
-	int   argc    = 1;
-	char *argv[1] = {(char *)&s_pointer_table};
-
-	return do_go_exec((void *)CONFIG_SYS_LOAD_ADDR, argc, argv);
-}
-#endif
-
 // Boulder: switch to the highest charged battery if the active battery
 //		    is too low too boot (either the DSP or userspace)
 static void deckard_select_boot_battery( deckard_devices_t *p_devices )
@@ -216,43 +145,6 @@ void deckard_battery_prep_for_boot( deckard_devices_t *p_devices )
 	}
 	else
 		deckard_log("Battery: %d mV\n", battery_mv);
-
-#if 0
-	soc = deckard_battery_get_capacity(p_devices->max17320);
-	if ( soc >= 0 ) {
-		deckard_log("Battery: %d %%\n", soc);
-		if (soc >= BATTERY_MIN_BOOT_SOC) {
-			// OK to boot
-			// Enable Charging
-			goto complete;
-		}
-	} else {
-		// fall back to voltage if capacity read fails
-		if (battery_mv >= BATTERY_MIN_BOOT_VOLTAGE) {
-			// OK to boot
-			// Enable Charging
-			goto complete;
-		}
-	}
-
-	// Check for UVLO (or charging and (trickle or precharge))
-	ret = deckard_battery_load_recovery_program();
-	if (ret != 0) {
-		deckard_log("Dead Battery Recovery load failed on error: %d\n", ret);
-		deckard_log("Attempting to boot anyway!\n");
-		goto complete;
-	}
-
-	s_pointer_table.pmic_pmk8550 = pmk8550;
-	s_pointer_table.pmic_pm8550b = pm8550b;
-
-	ret = deckard_battery_run_recovery_program();
-	if (ret != 0) {
-		deckard_log("Dead Battery Recovery Exec Failed on Error: %d\n", ret);
-		deckard_log("Attempting to boot anyway!\n");
-		goto complete;
-	}
-#endif
 
 complete:
 	// Enable Charging
