@@ -42,13 +42,13 @@ static void deckard_battery_enable_charging(struct udevice *pm8550b);
 
 // Boulder: switch to the highest charged battery if the active battery
 //		    is too low too boot (either the DSP or userspace)
-static void deckard_select_boot_battery( deckard_devices_t *p_devices )
+static bool deckard_select_boot_battery( deckard_devices_t *p_devices )
 {
 	struct udevice *pm8550b = p_devices->pm8550b;
 	struct udevice *p_northgate = p_devices->boulder_northgate;
 
 	if ( !p_northgate || !p_devices->max17320 || !p_devices->max17320_external )
-		return;
+		return false;
 
 	battery_t active_battery = northgate_hotswap_get_active_battery( p_northgate );
 	battery_t inactive_battery = ( active_battery == BATTERY_INTERNAL ? BATTERY_EXTERNAL : BATTERY_INTERNAL );
@@ -57,7 +57,7 @@ static void deckard_select_boot_battery( deckard_devices_t *p_devices )
 	// If the system can't identify the active battery, do not make any changes
 	if ( active_battery == BATTERY_UNKNOWN )
 	{
-		return;
+		return false;
 	}
 
 	// Check if no switch necessary to boot.  Let downstream tasks manage charging and switching profiles
@@ -65,7 +65,7 @@ static void deckard_select_boot_battery( deckard_devices_t *p_devices )
 	//	   the system
 	if ( deckard_battery_ok_for_userspace( p_devices ) && deckard_battery_ok_for_dsp( p_devices ) )
 	{
-		return;
+		return false;
 	}
 
 	// Active battery is too low to boot. Switch to the inactive battery if it has a higher charge
@@ -82,13 +82,13 @@ static void deckard_select_boot_battery( deckard_devices_t *p_devices )
 	{
 		deckard_log( "Error reading battery levels (active: %i soc %i ocv, inactive: %i soc %i ocv)\n",
 					active_soc, active_ocv, inactive_soc, inactive_ocv );
-		return;
+		return false;
 	}
 
 	// If the active battery reports a higher voltage or SOC than the inactive, do not switch batteries
 	if ( ( active_ocv >= inactive_ocv ) || ( active_soc >= inactive_soc ) )
 	{
-		return;
+		return false;
 	}
 
 	deckard_log( "%s battery active, too low to boot (%i soc, %i ocv), switching to %s battery (%i soc, %i ocv)\n",
@@ -100,7 +100,7 @@ static void deckard_select_boot_battery( deckard_devices_t *p_devices )
 	if ( pm8550b_enable_charging( pm8550b, false ) )
 	{
 		deckard_log( "Failed to disable charging, not switching battery\n" );
-		return;
+		return false;
 	}
 
 	northgate_hotswap_select_battery( p_northgate, inactive_battery );
@@ -108,41 +108,45 @@ static void deckard_select_boot_battery( deckard_devices_t *p_devices )
 
 	active_battery = northgate_hotswap_get_active_battery( p_northgate );
 	deckard_log( "Active battery is now %s\n", battery_str[active_battery] );
+
+	//we switched batteries??
+	return true;
+}
+
+static battery_t get_active_battery( deckard_devices_t *p_devices )
+{
+	struct udevice *p_northgate = p_devices->boulder_northgate;
+
+	if( p_northgate )
+		return northgate_hotswap_get_active_battery( p_northgate );
+
+	return BATTERY_INTERNAL;
 }
 
 void deckard_battery_prep_for_boot( deckard_devices_t *p_devices )
 {
 	struct udevice *pmk8550 = p_devices->pmk8550;
 	struct udevice *pm8550b = p_devices->pm8550b;
-	struct udevice *p_northgate = p_devices->boulder_northgate;
-
-	int ret;
 	uint16_t battery_mv;
+	battery_t active_battery;
 
-	deckard_select_boot_battery( p_devices );
+	// Select battery, and return true if we actually switch batteries
+	bool battery_switched = deckard_select_boot_battery( p_devices );
 
-	// Get Battery Voltage to Check for UVLO
-	// Note: pmk8550_get_battery_voltage returns the voltage level for whichever
-	//	   battery is actively powering the system
-	ret = pmk8550_get_battery_voltage(pmk8550, &battery_mv);
-	if (ret < 0) {
-		deckard_log("Failed to read battery voltage\n");
-		deckard_log("Attempting to boot anyway!\n");
-		goto complete;
-	}
+	// Get Battery Voltage to Check for UVLO from active / selected battery
+	int battery_voltage_ret = pmk8550_get_battery_voltage(pmk8550, &battery_mv);
 
-	// If on boulder, identify which battery is powering the system
-	if (p_northgate)
-	{
-		battery_t active_battery = northgate_hotswap_get_active_battery( p_northgate );
-		deckard_log("Battery: %d mV (source: %s)\n", battery_mv, battery_str[active_battery]);
-	}
-	else
-		deckard_log("Battery: %d mV\n", battery_mv);
+	// Get active battery
+	active_battery = get_active_battery( p_devices );
 
-complete:
 	// Enable Charging
 	deckard_battery_enable_charging(pm8550b);
+
+	// Now report which battery is active and it's voltage
+	if(battery_voltage_ret < 0)
+		deckard_log("Battery: failed to read from (source: %s)\n", battery_str[active_battery]);
+	else
+		deckard_log("Battery: %d mV (source: %s)\n", battery_mv, battery_str[active_battery]);
 }
 
 static void deckard_battery_enable_charging(struct udevice *pm8550b)
