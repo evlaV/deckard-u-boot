@@ -19,7 +19,10 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/evp.h>
+#include <openssl/opensslconf.h>
+#ifndef OPENSSL_NO_ENGINE
 #include <openssl/engine.h>
+#endif
 
 static int rsa_err(const char *msg)
 {
@@ -89,6 +92,7 @@ err_cert:
 	return ret;
 }
 
+#ifndef OPENSSL_NO_ENGINE
 /**
  * rsa_engine_get_pub_key() - read a public key from given engine
  *
@@ -158,6 +162,8 @@ static int rsa_engine_get_pub_key(const char *keydir, const char *name,
 	return 0;
 }
 
+#endif /* !OPENSSL_NO_ENGINE */
+
 /**
  * rsa_get_pub_key() - read a public key
  *
@@ -167,6 +173,7 @@ static int rsa_engine_get_pub_key(const char *keydir, const char *name,
  * @evpp	Returns EVP_PKEY object, or NULL on failure
  * Return: 0 if ok, -ve on error (in which case *evpp will be set to NULL)
  */
+#ifndef OPENSSL_NO_ENGINE
 static int rsa_get_pub_key(const char *keydir, const char *name,
 			   ENGINE *engine, EVP_PKEY **evpp)
 {
@@ -174,6 +181,13 @@ static int rsa_get_pub_key(const char *keydir, const char *name,
 		return rsa_engine_get_pub_key(keydir, name, engine, evpp);
 	return rsa_pem_get_pub_key(keydir, name, evpp);
 }
+#else
+static int rsa_get_pub_key(const char *keydir, const char *name,
+			   EVP_PKEY **evpp)
+{
+	return rsa_pem_get_pub_key(keydir, name, evpp);
+}
+#endif
 
 /**
  * rsa_pem_get_priv_key() - read a private key from a .key file
@@ -217,6 +231,7 @@ static int rsa_pem_get_priv_key(const char *keydir, const char *name,
 	return 0;
 }
 
+#ifndef OPENSSL_NO_ENGINE
 /**
  * rsa_engine_get_priv_key() - read a private key from given engine
  *
@@ -294,6 +309,8 @@ static int rsa_engine_get_priv_key(const char *keydir, const char *name,
 	return 0;
 }
 
+#endif /* !OPENSSL_NO_ENGINE */
+
 /**
  * rsa_get_priv_key() - read a private key
  *
@@ -303,6 +320,7 @@ static int rsa_engine_get_priv_key(const char *keydir, const char *name,
  * @evpp	Returns EVP_PKEY object, or NULL on failure
  * Return: 0 if ok, -ve on error (in which case *evpp will be set to NULL)
  */
+#ifndef OPENSSL_NO_ENGINE
 static int rsa_get_priv_key(const char *keydir, const char *name,
 			    const char *keyfile, ENGINE *engine, EVP_PKEY **evpp)
 {
@@ -311,6 +329,13 @@ static int rsa_get_priv_key(const char *keydir, const char *name,
 					       evpp);
 	return rsa_pem_get_priv_key(keydir, name, keyfile, evpp);
 }
+#else
+static int rsa_get_priv_key(const char *keydir, const char *name,
+			    const char *keyfile, EVP_PKEY **evpp)
+{
+	return rsa_pem_get_priv_key(keydir, name, keyfile, evpp);
+}
+#endif
 
 static int rsa_init(void)
 {
@@ -325,6 +350,7 @@ static int rsa_init(void)
 	return 0;
 }
 
+#ifndef OPENSSL_NO_ENGINE
 static int rsa_engine_init(const char *engine_id, ENGINE **pe)
 {
 	const char *key_pass;
@@ -380,6 +406,8 @@ static void rsa_engine_remove(ENGINE *e)
 		ENGINE_free(e);
 	}
 }
+
+#endif /* !OPENSSL_NO_ENGINE */
 
 static int rsa_sign_with_key(EVP_PKEY *pkey, struct padding_algo *padding_algo,
 			     struct checksum_algo *checksum_algo,
@@ -473,13 +501,16 @@ int rsa_sign(struct image_sign_info *info,
 	     uint8_t **sigp, uint *sig_len)
 {
 	EVP_PKEY *pkey = NULL;
+#ifndef OPENSSL_NO_ENGINE
 	ENGINE *e = NULL;
+#endif
 	int ret;
 
 	ret = rsa_init();
 	if (ret)
 		return ret;
 
+#ifndef OPENSSL_NO_ENGINE
 	if (info->engine_id) {
 		ret = rsa_engine_init(info->engine_id, &e);
 		if (ret)
@@ -488,6 +519,14 @@ int rsa_sign(struct image_sign_info *info,
 
 	ret = rsa_get_priv_key(info->keydir, info->keyname, info->keyfile,
 			       e, &pkey);
+#else
+	if (info->engine_id) {
+		fprintf(stderr, "OpenSSL ENGINE support is unavailable\n");
+		return -ENOTSUP;
+	}
+	ret = rsa_get_priv_key(info->keydir, info->keyname, info->keyfile,
+			       &pkey);
+#endif
 	if (ret)
 		goto err_priv;
 	ret = rsa_sign_with_key(pkey, info->padding, info->checksum, region,
@@ -496,16 +535,20 @@ int rsa_sign(struct image_sign_info *info,
 		goto err_sign;
 
 	EVP_PKEY_free(pkey);
+#ifndef OPENSSL_NO_ENGINE
 	if (info->engine_id)
 		rsa_engine_remove(e);
+#endif
 
 	return ret;
 
 err_sign:
 	EVP_PKEY_free(pkey);
 err_priv:
+#ifndef OPENSSL_NO_ENGINE
 	if (info->engine_id)
 		rsa_engine_remove(e);
+#endif
 	return ret;
 }
 
@@ -642,15 +685,25 @@ int rsa_add_verify_data(struct image_sign_info *info, void *keydest)
 	int bits;
 	RSA *rsa;
 	EVP_PKEY *pkey = NULL;
+#ifndef OPENSSL_NO_ENGINE
 	ENGINE *e = NULL;
+#endif
 
 	debug("%s: Getting verification data\n", __func__);
+#ifndef OPENSSL_NO_ENGINE
 	if (info->engine_id) {
 		ret = rsa_engine_init(info->engine_id, &e);
 		if (ret)
 			return ret;
 	}
 	ret = rsa_get_pub_key(info->keydir, info->keyname, e, &pkey);
+#else
+	if (info->engine_id) {
+		fprintf(stderr, "OpenSSL ENGINE support is unavailable\n");
+		return -ENOTSUP;
+	}
+	ret = rsa_get_pub_key(info->keydir, info->keyname, &pkey);
+#endif
 	if (ret)
 		goto err_get_pub_key;
 
@@ -726,9 +779,10 @@ done:
 err_get_params:
 	EVP_PKEY_free(pkey);
 err_get_pub_key:
+#ifndef OPENSSL_NO_ENGINE
 	if (info->engine_id)
 		rsa_engine_remove(e);
-
+#endif
 	if (ret)
 		return ret;
 
