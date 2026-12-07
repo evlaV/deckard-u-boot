@@ -35,7 +35,7 @@ typedef union ADSP_PayloadOut_t {
         uint32_t magic  : 2;  // DECKARD_ADSP_OUT_MAGIC
         uint32_t sequence_count : 4; // sequence counter.  increments on each update
 		uint32_t run_state : 2; // ADSPLite_RunState_t
-		uint32_t fuel_gauge_internal : 8;  // 255 is invalid
+		uint32_t active_fuel_gauge_soc : 8;  // 255 is invalid
 		uint32_t battery_ok_for_userspace : 1;
 		uint32_t inhibit_poweroff : 1; // inhibit poweroff?
 		uint32_t pdo_volt : 4; // V
@@ -144,7 +144,7 @@ void deckard_adsp_state_clear( ADSP_State_t * payload )
 	payload->sequence_count = 0;
 	payload->battery_ok_for_userspace = true; // fail safe
 	payload->inhibit_poweroff = true;
-	payload->fuel_gauge_internal = 255; // invalid
+	payload->active_fuel_gauge_soc = 255; // invalid
 }
 
 void deckard_adsp_read( ADSP_State_t * payload )
@@ -159,7 +159,7 @@ void deckard_adsp_read( ADSP_State_t * payload )
 		payload->sequence_count = ( data.bits.sequence_count ) + 1; // to not overlap with 0
 		payload->battery_ok_for_userspace = data.bits.battery_ok_for_userspace;
 		payload->inhibit_poweroff = data.bits.inhibit_poweroff;
-		payload->fuel_gauge_internal = data.bits.fuel_gauge_internal;
+		payload->active_fuel_gauge_soc = data.bits.active_fuel_gauge_soc;
 		payload->pdo_volt = data.bits.pdo_volt * 1000;
 		payload->pdo_cur = data.bits.pdo_cur * 100;
 	}
