@@ -32,7 +32,7 @@ typedef struct ADSP_State_t
     int sequence_count;
     bool battery_ok_for_userspace;
     bool inhibit_poweroff;
-    int fuel_gauge_internal;
+    int active_fuel_gauge_soc;
     unsigned pdo_volt; // V
     unsigned pdo_cur; // mA
     unsigned qph_state;
