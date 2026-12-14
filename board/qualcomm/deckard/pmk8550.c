@@ -258,7 +258,7 @@ int pmk8550_get_on_off_reason(struct pon_on_off_reason *reason)
 	for(i = 0; i < PON_EVENT_LOG_AREA_SIZE - 2; i += 4) {
 		switch (pon_events[i + 2]) {
 			case PM_PON_EVENT_RESET_TYPE:
-				data = pon_events[i + 1] | pon_events[i];
+				data = (pon_events[i + 1] << 8) | pon_events[i];
 
 				// Only use first one
 				if (reason->type)
@@ -280,7 +280,7 @@ int pmk8550_get_on_off_reason(struct pon_on_off_reason *reason)
 				break;
 
 			case PM_PON_EVENT_RESET_TRIGGER:
-				data = pon_events[i + 1] | pon_events[i];
+				data = (pon_events[i + 1] << 8) | pon_events[i];
 
 				// Only use first one
 				if (reason->trigger)
@@ -319,7 +319,7 @@ int pmk8550_get_on_off_reason(struct pon_on_off_reason *reason)
 				break;
 
 			case PM_PON_EVENT_PON_TRIGGER:
-				data = pon_events[i + 1] | pon_events[i];	
+				data = (pon_events[i + 1] << 8) | pon_events[i];
 				reason->trigger_data.known_rsn = true;
 				switch (data) {
 					case PON_PBS_KEYPD_PWR_N_RSN:  
